@@ -91,7 +91,7 @@ void atualizar_limites(void){
             if(strncmp(buffer, "MIN=", 4) == 0){//Compara duas Strings, no caso Buffer e "MIN=", se MIN= estiver nos 4 primeiros caracteres de buffer, sabemos que o usuário quer alterar o valor mínimo, se iguais retornam 0(entrando no if)
 
                 min_temporario = atof(&buffer[4]);//Extrai do buffer somente o valor digitado
-                if(min_temporario >= temperatura_MAX){
+                if((min_temporario < 0) || (min_temporario >= temperatura_MAX)){
                   UART_texto("Valor min inválido\n");
                 }
                 else{
@@ -151,13 +151,17 @@ void atualizar_limites(void){
 }
 
 void verificar_BOTOES(void){
-
+    char texto[20];
+    
     // Verifica se PC0 foi pressionado para aumentar o setpoint
     if(!(PINC & (1 << PC0))){
 
         if((temperatura_desejada + 0.1) <= temperatura_MAX){
             temperatura_desejada += 0.1;
             UART_texto("Setpoint atualizado para: ");
+            dtostrf(temperatura_desejada, 5, 1, texto);
+            UART_texto(texto);
+            UART_texto("\r\n");
         }
 
         // Aguarda o botão ser solto
@@ -170,6 +174,9 @@ void verificar_BOTOES(void){
         if((temperatura_desejada - 0.1) >= temperatura_MIN){
             temperatura_desejada -= 0.1;
             UART_texto("Setpoint atualizado para: ");
+            dtostrf(temperatura_desejada, 5, 1, texto); //dtostrf(valor, largura, casas_decimais, destino);
+            UART_texto(texto);
+            UART_texto("\r\n");
         }
 
         // Aguarda o botão ser solto
