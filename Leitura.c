@@ -100,7 +100,7 @@ int main(void) {
             sprintf(buffer, "%u.%u;%u;%u.%02u\r\n", seg_int, seg_dec, leitura_adc, temp_int, temp_dec);
             UART_str(buffer);
 
-            tempo_ms += 500; // Incrementa 0,5s
+            tempo_ms += 500; // Incrementa 0,5s, Taxa de amostragem 
         }
     }
 }
