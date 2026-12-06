@@ -119,6 +119,21 @@ void atualizar_limites(void){
                     }
                 }
             }
+            
+            else if(strncmp(buffer, "SET=", 4) == 0){//Compara duas Strings, no caso Buffer e "SET=", se SET= estiver nos 4 primeiros caracteres de buffer, sabemos que o usuário quer alterar o valor máximo, se iguais retornam 0(entrando no if)
+
+                setpoint_temporario = atof(&buffer[4]);//Extrai do buffer somente o valor digitado
+                if((temperatura_MIN >= setpoint_temporario) | (temperatura_MAX <= setpoint_temporario){
+                    UART_texto("Valor setpoint inválido\n");
+                }
+                else{
+                    temperatura_desejada = setpoint_temporario;
+                    UART_texto("Setpoint atualizado para: ");
+                    dtostrf(temperatura_desejada, 5, 1, texto); //dtostrf(valor, largura, casas_decimais, destino);
+                    UART_texto(texto);
+                    UART_texto("\r\n");
+                }
+            }
 
             else{
 
@@ -184,6 +199,10 @@ void verificar_BOTOES(void){
     }
 }
 
+void verificar_setpoint_Serial(void){
+    
+}
+
 int main(void){
 
     config_BUZZER();
@@ -196,8 +215,9 @@ int main(void){
         //Verifica se chegou algum dado pela serial
         atualizar_limites();
         //Exemplo de comando para atualizar
-        //MIN=20
-        //MAX=50
+        //MIN=20.3
+        //MAX=50.4
+        //SET=30.0
         verificar_temperatura(); //Verifica se valor da temperatura está dentro dos limites
         verificar_BOTOES();
     }
