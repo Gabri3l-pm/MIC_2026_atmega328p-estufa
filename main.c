@@ -15,13 +15,21 @@ uint8_t indice = 0;
 
 float temperatura_MIN = 20.0;
 float temperatura_MAX = 60.0;
-
+float temperatura_desejada = 30.0;
 float temperatura_convertida = 0.0;
 
 void config_BUZZER(void){
     DDRB |= (1 << PB0); //Configura PB0 como saída
     PORTB &= ~(1 << PB0); // Coloca PB0 em nível lógico LOW (0)
     //PB0 é o pino 8 do arduíno, para chegar ao buzzer da bancada PIC-2377, é necessário realizar a conexão no pino CH1-6
+}
+
+void config_BOTOES(void){
+    // Configura PC0 e PC1 como entradas
+    DDRC &= ~((1 << PC0) | (1 << PC1));
+
+    // Habilita os resistores internos de pull-up
+    PORTC |= (1 << PC0) | (1 << PC1);
 }
 
 void UART_init(void){
@@ -65,6 +73,8 @@ void UART_texto(char *texto){ //Função para encaminhar uma frase pela comunica
 void atualizar_limites(void){
 
     char dado;
+    float min_temporario;
+    float max_temporario;
 
     //Verifica se chegou algum dado pela UART
     //UCSR0A: Possuí informações sobre o estado da comunicação serial.
@@ -80,16 +90,34 @@ void atualizar_limites(void){
 
             if(strncmp(buffer, "MIN=", 4) == 0){//Compara duas Strings, no caso Buffer e "MIN=", se MIN= estiver nos 4 primeiros caracteres de buffer, sabemos que o usuário quer alterar o valor mínimo, se iguais retornam 0(entrando no if)
 
-                temperatura_MIN = atof(&buffer[4]);//Extrai do buffer somente o valor digitado
-
-                UART_texto("MIN atualizado!\r\n");//Imprime no serial a mensagem avisando que a temperatura foi atualizada
+                min_temporario = atof(&buffer[4]);//Extrai do buffer somente o valor digitado
+                if(min_temporario >= temperatura_MAX){
+                  UART_texto("Valor min inválido\n");
+                }
+                else{
+                    temperatura_MIN = min_temporario;
+                    UART_texto("MIN atualizado!\r\n");//Imprime no serial a mensagem avisando que a temperatura foi atualizada
+                    if(temperatura_desejada <= temperatura_MIN){
+                        temperatura_desejada = (temperatura_MIN + ((temperatura_MAX - temperatura_MIN)/2));
+                        UART_texto("setpoint atualizado!\n");
+                    }
+                }
             }
 
             else if(strncmp(buffer, "MAX=", 4) == 0){//Compara duas Strings, no caso Buffer e "MAX=", se MAX= estiver nos 4 primeiros caracteres de buffer, sabemos que o usuário quer alterar o valor máximo, se iguais retornam 0(entrando no if)
 
-                temperatura_MAX = atof(&buffer[4]);//Extrai do buffer somente o valor digitado
-
-                UART_texto("MAX atualizado!\r\n");//Imprime no serial a mensagem avisando que a temperatura foi atualizada
+                max_temporario = atof(&buffer[4]);//Extrai do buffer somente o valor digitado
+                if(max_temporario <= temperatura_MIN){
+                    UART_texto("Valor max inválido\n");
+                }
+                else{
+                    temperatura_MAX = max_temporario;
+                    UART_texto("MAX atualizado!\r\n");//Imprime no serial a mensagem avisando que a temperatura foi atualizada
+                    if(temperatura_desejada >= temperatura_MAX){
+                        temperatura_desejada = (temperatura_MIN + ((temperatura_MAX - temperatura_MIN)/2));
+                        UART_texto("setpoint atualizado!\n");
+                    }
+                }
             }
 
             else{
@@ -102,14 +130,58 @@ void atualizar_limites(void){
 
         else if(indice < sizeof(buffer) - 1){
 
-            buffer[indice++] = dado;//Adiciona o caractere digitado no buffer
+            buffer[indice++] = dado;
         }
+        else{
+
+            // Descarta os caracteres restantes até receber ENTER
+            while(dado != '\n'){
+
+                while(!(UCSR0A & (1 << RXC0)));
+
+                dado = UDR0;
+            }
+
+                indice = 0;
+                memset(buffer, 0, sizeof(buffer));
+                UART_texto("Erro: comando muito grande!\n");
+        }
+        
+    }
+}
+
+void verificar_BOTOES(void){
+
+    // Verifica se PC0 foi pressionado para aumentar o setpoint
+    if(!(PINC & (1 << PC0))){
+
+        if((temperatura_desejada + 0.1) <= temperatura_MAX){
+            temperatura_desejada += 0.1;
+            UART_texto("Setpoint atualizado para: ");
+        }
+
+        // Aguarda o botão ser solto
+        while(!(PINC & (1 << PC0)));
+    }
+
+    // Verifica se PC1 foi pressionado para diminuir o setpoint
+    if(!(PINC & (1 << PC1))){
+
+        if((temperatura_desejada - 0.1) >= temperatura_MIN){
+            temperatura_desejada -= 0.1;
+            UART_texto("Setpoint atualizado para: ");
+        }
+
+        // Aguarda o botão ser solto
+        while(!(PINC & (1 << PC1)));
     }
 }
 
 int main(void){
 
     config_BUZZER();
+    
+    config_BOTOES();
     
     UART_init();
 
@@ -120,5 +192,6 @@ int main(void){
         //MIN=20
         //MAX=50
         verificar_temperatura(); //Verifica se valor da temperatura está dentro dos limites
+        verificar_BOTOES();
     }
 }
