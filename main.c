@@ -9,8 +9,9 @@
 #include <avr/io.h> //Mapeamento dos registradores || No microship studio #include <xc.h>
 #include <stdlib.h>
 #include <string.h>
+#include <avr/interrupt.h>
 
-#define TS_COONTROLE   0.5f // Periodo de amostragem do controlador em segundos (2 Hz = 0,5 s)
+#define TS_CONTROLE   0.5f // Periodo de amostragem do controlador em segundos (2 Hz = 0,5 s)
 #define PID_SAIDA_MIN   0.0f // Limite minimo da saida de controle (0% de potencia na lampada)
 #define PID_SAIDA_MAX   100.0f // Limite maximo da saida de controle (100% de potencia na lampada)
 #define USAR_PID        0      // 0 = malha ON-OFF com histerese (obrigatorio) | 1 = malha PID completa
@@ -427,6 +428,8 @@ int main(void){
 	config_ADC();
 
 	config_PWM();
+
+    config_Timer1_2Hz();
 
 	PID_init(&pid_temp, 2.0f, 0.1f, 0.0f, TS_CONTROLE, 0.5f, PID_SAIDA_MIN, PID_SAIDA_MAX);
 
