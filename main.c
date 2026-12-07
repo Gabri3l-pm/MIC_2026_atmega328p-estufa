@@ -13,6 +13,8 @@
 #define TS_COONTROLE   0.5f // Periodo de amostragem do controlador em segundos (2 Hz = 0,5 s)
 #define PID_SAIDA_MIN   0.0f // Limite minimo da saida de controle (0% de potencia na lampada)
 #define PID_SAIDA_MAX   100.0f // Limite maximo da saida de controle (100% de potencia na lampada)
+#define USAR_PID        0      // 0 = malha ON-OFF com histerese (obrigatorio) | 1 = malha PID completa
+#define HISTERESE_C     0.5f   //banda morta (+/- 0,5 °C) para evitar chaveamento rapido no modo ON-OFF
 
 // Estrutura que agrupa parametros e estados internos do controlador PID paralelo
 typedef struct {                                
@@ -39,6 +41,7 @@ float temperatura_desejada = 30.0;
 float temperatura_convertida = 0.0;
 float saida_controle = 0.0f;
 PID_Controle pid_temp; //instancia global do controlador PID
+volatile uint8_t flag_controle = 0; //flag sinalizada pela ISR do Timer1 a cada 0,5 s
 
 void PID_init(PID_Controle *pid, float Kp, float Ki, float Kd, float Ts, float tau_d, float u_min, float u_max) {
     pid->Kp = Kp;
@@ -98,6 +101,75 @@ float PID_calcular(PID_Controle *pid, float setpoint, float medicao) {
     return u;// Retorna a potencia de controle
 }
 
+
+float controle_ON_OFF(float setpoint, float medicao) { // Malha simples ON-OFF com histerese
+    if (medicao < (setpoint - HISTERESE_C)) { // temperatura abaixo do limite inferior da banda
+        return PID_SAIDA_MAX; //liga a lampada em 100%
+    } else if (medicao > (setpoint + HISTERESE_C)) { //temperatura acima do limite superior da banda
+        return PID_SAIDA_MIN; //desliga a lampada (0%)
+    } // <<< [ADICIONADO]
+    return saida_controle; //dentro da faixa de histerese mantem o estado anterior
+}
+
+// ADC no canal ADC2 (PC2 / A2): clock de 125 kHz (Datasheet Secao 23.4 exige 50 kHz a 200 kHz)
+void config_ADC(void) { // fADC = 16.000.000 / 128 = 125 kHz
+    ADMUX = (1 << REFS0) | (1 << MUX1); //REFS1:0=01 (AVCC=5V, Tab. 23-3); ADLAR=0 (dir.); MUX3:0=0010 seleciona ADC2/PC2
+    DIDR0 = (1 << ADC2D); // desabilita buffer digital no pino PC2 para reduzir ruido/consumo 
+    ADCSRA = (1 << ADEN) | (1 << ADPS2) | (1 << ADPS1) | (1 << ADPS0); // ADEN=1 liga ADC; ADPS2:0=111 prescaler 128
+
+    ADCSRA |= (1 << ADSC); //dispara 1a conversao de inicializacao
+    while (ADCSRA & (1 << ADSC)); //aguarda ADSC voltar a 0 indicando fim da conversao
+    (void)ADC; //le ADCL/ADCH e descarta a primeira amostra de estabilizacao
+}
+
+// Conversao LM35 pelo datasheet (10 mV/°C) com VREF = 5,0 V e ADC de 10 bits (1024 niveis):
+// T(°C) = (ADC * 5,0 V) / (1024 * 0,01 V/°C) = ADC * (500,0 / 1024,0)
+float ler_temperatura_LM35(void) { 
+    ADCSRA |= (1 << ADSC); //inicia conversao unica no canal ADC2
+    while (ADCSRA & (1 << ADSC)); //aguarda 13 ciclos do ADC
+    uint16_t leitura = ADC; //le ADCL primeiro e ADCH depois
+    return ((float)leitura * 500.0f) / 1024.0f; //converte contagem 0..1023 diretamente para graus Celsius
+}
+
+// Timer0 em Fast PWM 8 bits (Modo 3, TOP = 0xFF) no pino OC0A (PD6 / pino 6 do Arduino Uno)
+// Prescaler 64: fPWM = 16.000.000 / (64 * 256) = 976,56 Hz
+void config_PWM(void) { 
+    DDRD |= (1 << DDD6); //Configura PD6 (OC0A) como saida digital
+    PORTD &= ~(1 << PORTD6); //Inicia pino PD6 em nivel baixo (0V, lampada desligada)
+    TCCR0A = (1 << WGM01) | (1 << WGM00); // WGM02:0=011 seleciona Fast PWM 8 bits; COM0A1:0=00 inicia desligado em 0V
+    TCCR0B = (1 << CS01) | (1 << CS00); //CS02:0=011 define prescaler 64 para fPWM = 976,56 Hz
+    OCR0A = 0; //zera o registrador de comparacao do PWM
+} 
+
+void atualizar_PWM(float potencia_percent) {// Aplica potencia de 0,0% a 100,0% no PWM da lampada (trata 0% real sem pulso residual do Fast PWM
+    if (potencia_percent <= 0.0f) { //Sse 0%, desconecta OC0A para evitar pulso de 1/256 proprio do Fast PWM
+        TCCR0A &= ~(1 << COM0A1); //COM0A1:0=00 devolve controle do pino PD6 para PORTD (Secao 14.9.1)
+        PORTD &= ~(1 << PORTD6); //Garante 0V fixo na saida da lampada
+        OCR0A = 0;
+        return;
+    } 
+
+    if (potencia_percent > 100.0f) {//limita teto em 100%
+        potencia_percent = 100.0f; //satura em 100%
+    }
+
+    OCR0A = (uint8_t)((potencia_percent * 255.0f) / 100.0f + 0.5f); //converte 0..100% para 0..255 com arredondamento
+    TCCR0A |= (1 << COM0A1); //COM0A1:0=10 ativa Fast PWM nao-inversor no pino OC0A/PD6
+} 
+// Timer1 (16 bits) em Modo CTC (Modo 4, TOP = OCR1A) para base de tempo exata de 0,5 s (2 Hz) 
+// Prescaler 256: OCR1A = [(16.000.000 * 0,5) / 256] - 1 = 31249 (erro = 0,000%)
+void config_Timer1_2Hz(void) {
+    TCCR1A = 0x00; //desconecta pinos OC1A/OC1B e define WGM11:0=00
+    TCCR1B = (1 << WGM12) | (1 << CS12); //WGM13:0=0100 ativa modo CTC (Tab. 15-5); CS12:0=100 prescaler 256
+    OCR1A = 31249; // conta de 0 a 31249 (31250 pulsos * 16 us = 0,500000 s exatos)
+    TIMSK1 = (1 << OCIE1A); //habilita interrupcao de Compare Match A no Timer1 
+} 
+
+ 
+ISR(TIMER1_COMPA_vect) { // Rotina de interrupcao do Timer1 Compare Match A, frequencia de 2 hz
+    flag_controle = 1; //avisa o main() para ler o LM35, atualizar o controle e enviar pela UART
+}
+
 void config_BUZZER(void){
     DDRB |= (1 << PB0); //Configura PB0 como saída
     PORTB &= ~(1 << PB0); // Coloca PB0 em nível lógico LOW (0)
@@ -149,6 +221,21 @@ void UART_texto(const char *texto){ //Função para encaminhar uma frase pela co
         texto++; //Avança 1 caractere
     }
 }
+
+void enviar_telemetria_UART(void) { // Envia periodicamente temperatura atual, setpoint e potencia PWM pela UART
+    char texto[12]; // buffer temporario para formatar floats com dtostrf()
+
+    UART_texto("Temp: ");
+    dtostrf(temperatura_convertida, 5, 1, texto); //formata temperatura em °C com 1 casa decimal
+    UART_texto(texto);
+    UART_texto(" C | Set: ");
+    dtostrf(temperatura_desejada, 5, 1, texto); // Formata setpoint atual em °C
+    UART_texto(texto); 
+    UART_texto(" C | PWM: "); 
+    dtostrf(saida_controle, 5, 1, texto); //formata duty cycle atual em %
+    UART_texto(texto);
+    UART_texto("%\r\n"); //Encerra a linha de telemetria
+} 
 
 void atualizar_limites(void){
 
@@ -328,17 +415,22 @@ void verificar_BOTOES(void){
     }
 }
 
-void verificar_setpoint_Serial(void){
-    
-}
-
 int main(void){
+	uint8_t contador_envio = 0; //Divide a taxa de 0,5 s por 2 para enviar telemetria a cada 1,0 s
 
     config_BUZZER();
     
     config_BOTOES();
     
     UART_init();
+
+	config_ADC();
+
+	config_PWM();
+
+	PID_init(&pid_temp, 2.0f, 0.1f, 0.0f, TS_CONTROLE, 0.5f, PID_SAIDA_MIN, PID_SAIDA_MAX);
+
+	sei();
 
     while(1){ //Manter loop para microcontrolador funcionar repetidamente
         //Verifica se chegou algum dado pela serial
@@ -349,5 +441,26 @@ int main(void){
         //SET=30.0
         verificar_temperatura(); //Verifica se valor da temperatura está dentro dos limites
         verificar_BOTOES();
+
+		if(flag_controle){ //executa a malha exatamente a cada 0,5 s (2 Hz) sem usar _delay_ms()
+            flag_controle = 0; //limpa a flag para o proximo disparo do Timer1
+
+            temperatura_convertida = ler_temperatura_LM35(); //le ADC2 e converte tensao do LM35 para °C
+            verificar_temperatura(); //movido para dentro da cadencia de 0,5 s apos atualizar a leitura
+
+            if(USAR_PID){ //seleciona o algoritmo de controle conforme a macro do topo
+                saida_controle = PID_calcular(&pid_temp, temperatura_desejada, temperatura_convertida); //malha PID paralela
+            } else {
+                saida_controle = controle_ON_OFF(temperatura_desejada, temperatura_convertida); // Controle ON-OFF com histerese
+            }
+
+            atualizar_PWM(saida_controle); //atualiza o duty cycle (0% a 100%) no pino PD6 da lampada
+
+            contador_envio++; //conta ticks de 0,5 s
+            if(contador_envio >= 2){ //2 * 0,5 s = 1,0 s
+                contador_envio = 0; //reinicia divisor de telemetria
+                enviar_telemetria_UART(); // envia Temp, Set e PWM pela serial a cada 1 segundo
+            } 
+        } 
     }
 }
