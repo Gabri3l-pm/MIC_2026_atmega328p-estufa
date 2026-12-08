@@ -22,7 +22,7 @@ void config_BUZZER(void){
     //PB0 é o pino 8 do arduíno, para chegar ao buzzer da bancada PIC-2377, é necessário realizar a conexão no pino CH1-6
 }
 
-void main(void){
+int main(void){
 
       config_BOTOES();
       config_BUZZER();
@@ -45,5 +45,3 @@ void main(void){
             }
         }
     }
-
-}

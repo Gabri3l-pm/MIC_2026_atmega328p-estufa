@@ -16,6 +16,7 @@
 #define PID_SAIDA_MAX   100.0f // Limite maximo da saida de controle (100% de potencia na lampada)
 #define USAR_PID        0      // 0 = malha ON-OFF com histerese (obrigatorio) | 1 = malha PID completa
 #define HISTERESE_C     0.5f   //banda morta (+/- 0,5 °C) para evitar chaveamento rapido no modo ON-OFF
+#define FILTRO_M        120    // Comprimento do filtro FIR de Media Movel (120 amostras a ~120 Hz = janela de ~1 s)
 
 // Estrutura que agrupa parametros e estados internos do controlador PID paralelo
 typedef struct {                                
@@ -33,6 +34,13 @@ typedef struct {
     uint8_t inicializado; 	// Flag (0/1) que evita pico derivativo na primeira execucao do controle
 } PID_Controle;
 
+typedef struct {
+    uint16_t amostras[FILTRO_M]; // Buffer circular com as ultimas M leituras brutas do ADC
+    uint32_t soma;  // Soma acumulada das M amostras no buffer
+    uint8_t pos;    // Posicao atual de escrita no buffer circular (0..FILTRO_M-1)
+    uint8_t inicializado;   // Flag para preencher o buffer com a 1a leitura (evita iniciar em 0 °C)
+} Filtro_MediaMovel;
+
 char buffer[20];
 uint8_t indice = 0;
 
@@ -42,7 +50,9 @@ float temperatura_desejada = 30.0;
 float temperatura_convertida = 0.0;
 float saida_controle = 0.0f;
 PID_Controle pid_temp; //instancia global do controlador PID
+Filtro_MediaMovel filtro_adc; //instancia global do filtro FIR
 volatile uint8_t flag_controle = 0; //flag sinalizada pela ISR do Timer1 a cada 0,5 s
+volatile uint8_t flag_amostrar_filtro = 0;// flag sinalizada pela ISR do Timer2 a ~120 Hz
 
 void PID_init(PID_Controle *pid, float Kp, float Ki, float Kd, float Ts, float tau_d, float u_min, float u_max) {
     pid->Kp = Kp;
@@ -112,6 +122,38 @@ float controle_ON_OFF(float setpoint, float medicao) { // Malha simples ON-OFF c
     return saida_controle; //dentro da faixa de histerese mantem o estado anterior
 }
 
+void filtro_init(Filtro_MediaMovel *f) {
+    f->soma = 0;
+    f->pos = 0;
+    f->inicializado = 0;
+}
+
+void filtro_atualizar(Filtro_MediaMovel *f, uint16_t amostra) {
+    if (!f->inicializado) { // Na 1a leitura, preenche todo o buffer com a amostra atual (sem transiente saindo de 0 °C)
+        for (uint8_t i = 0; i < FILTRO_M; i++) {
+            f->amostras[i] = amostra;
+        }
+        f->soma = (uint32_t)amostra * FILTRO_M;
+        f->pos = 0;
+        f->inicializado = 1;
+        return;
+    }
+
+    f->soma -= f->amostras[f->pos]; // Remove a amostra mais antiga (x[n-M])
+    f->amostras[f->pos] = amostra;  // Grava a amostra nova (x[n])
+    f->soma += amostra;             // Soma a amostra nova no acumulador
+
+    f->pos++;
+    if (f->pos >= FILTRO_M) {
+        f->pos = 0;
+    }
+}
+
+float filtro_obter_temperatura(const Filtro_MediaMovel *f) {
+    float adc_medio = (float)f->soma / (float)FILTRO_M;
+    return (adc_medio * 500.0f) / 1024.0f;
+}
+
 // ADC no canal ADC2 (PC2 / A2): clock de 125 kHz (Datasheet Secao 23.4 exige 50 kHz a 200 kHz)
 void config_ADC(void) { // fADC = 16.000.000 / 128 = 125 kHz
     ADMUX = (1 << REFS0) | (1 << MUX1); //REFS1:0=01 (AVCC=5V, Tab. 23-3); ADLAR=0 (dir.); MUX3:0=0010 seleciona ADC2/PC2
@@ -121,6 +163,12 @@ void config_ADC(void) { // fADC = 16.000.000 / 128 = 125 kHz
     ADCSRA |= (1 << ADSC); //dispara 1a conversao de inicializacao
     while (ADCSRA & (1 << ADSC)); //aguarda ADSC voltar a 0 indicando fim da conversao
     (void)ADC; //le ADCL/ADCH e descarta a primeira amostra de estabilizacao
+}
+
+uint16_t ler_ADC_bruto(void) {
+    ADCSRA |= (1 << ADSC);        // inicia conversao unica no canal ADC2
+    while (ADCSRA & (1 << ADSC)); // aguarda 13 ciclos do ADC
+    return ADC;                   // retorna contagem bruta 0..1023
 }
 
 // Conversao LM35 pelo datasheet (10 mV/°C) com VREF = 5,0 V e ADC de 10 bits (1024 niveis):
@@ -169,6 +217,19 @@ void config_Timer1_2Hz(void) {
  
 ISR(TIMER1_COMPA_vect) { // Rotina de interrupcao do Timer1 Compare Match A, frequencia de 2 hz
     flag_controle = 1; //avisa o main() para ler o LM35, atualizar o controle e enviar pela UART
+}
+
+// Timer2 (8 bits) em Modo CTC (Modo 2, TOP = OCR2A) para amostragem do filtro em ~120 Hz
+// Prescaler 1024: OCR2A = [(16.000.000 / (1024 * 120)) - 1] = 129 -> f = 120,19 Hz
+void config_Timer2_120Hz(void) {
+    TCCR2A = (1 << WGM21);                            // WGM22:0=010 ativa modo CTC; pinos OC2A/OC2B desconectados
+    TCCR2B = (1 << CS22) | (1 << CS21) | (1 << CS20); // CS22:0=111 define prescaler 1024 no Timer2
+    OCR2A = 129;                                      // conta de 0 a 129 (130 pulsos * 64 us = 8,32 ms -> ~120,19 Hz)
+    TIMSK2 = (1 << OCIE2A);                           // habilita interrupcao de Compare Match A no Timer2
+}
+
+ISR(TIMER2_COMPA_vect) { // Rotina de interrupcao do Timer2 Compare Match A, frequencia de ~120 Hz
+    flag_amostrar_filtro = 1; // avisa o main() para amostrar o ADC e alimentar o filtro FIR
 }
 
 void config_BUZZER(void){
@@ -427,9 +488,15 @@ int main(void){
 
 	config_ADC();
 
+    filtro_init(&filtro_adc);
+
+    filtro_atualizar(&filtro_adc, ler_ADC_bruto()); // Pre-carrega o buffer com a temperatura ambiente inicial
+
 	config_PWM();
 
     config_Timer1_2Hz();
+
+    config_Timer2_120Hz();
 
 	PID_init(&pid_temp, 2.0f, 0.1f, 0.0f, TS_CONTROLE, 0.5f, PID_SAIDA_MIN, PID_SAIDA_MAX);
 
@@ -444,6 +511,11 @@ int main(void){
         //SET=30.0
         verificar_temperatura(); //Verifica se valor da temperatura está dentro dos limites
         verificar_BOTOES();
+
+        if(flag_amostrar_filtro){ // Coleta 1 amostra do ADC a ~120 Hz para o filtro FIR de media movel
+            flag_amostrar_filtro = 0;
+            filtro_atualizar(&filtro_adc, ler_ADC_bruto());
+        }
 
 		if(flag_controle){ //executa a malha exatamente a cada 0,5 s (2 Hz) sem usar _delay_ms()
             flag_controle = 0; //limpa a flag para o proximo disparo do Timer1
