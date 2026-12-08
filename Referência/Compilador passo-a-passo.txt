@@ -1,11 +1,11 @@
 # 1) Compilar o codigo C para o ATmega328P
-avr-gcc -mmcu=atmega328p -Os -Wall -o Leitura.elf Leitura.c
+avr-gcc -mmcu=atmega328p -Os -Wall -o main.elf main.c
 
 # 2) Converter o binario para formato Intel HEX
-avr-objcopy -O ihex -R .eeprom Leitura.elf Leitura.hex
+avr-objcopy -O ihex -R .eeprom main.elf main.hex
 
 # 3) Subir no Arduino Uno (ATmega328P) pela porta COM
-avrdude -c arduino -p m328p -P COM4 -b 115200 -U flash:w:Leitura.hex:i
+avrdude -c arduino -p m328p -P COM4 -b 115200 -U flash:w:main.hex:i
 
 # 4) Disparar a coleta, acompanhar pelo LED e gerar dados_planta.csv
-powershell -ExecutionPolicy Bypass -File .\Leitura.ps1 -Porta COM4
+powershell -ExecutionPolicy Bypass -File .\Monitor.ps1 -Porta COM4
