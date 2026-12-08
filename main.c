@@ -240,18 +240,18 @@ void enviar_telemetria_UART(void) { // Envia periodicamente temperatura atual, s
 
 void atualizar_limites(void){
 
-    char dado;
-	char texto[20]; // buffer usado pelo dtostrf() em SET=, KP=, KI= e KD=
-    float min_temporario;
-    float max_temporario;
-	float setpoint_temporario;// faltava declarar esta variavel usada no SET=
-	float ganho_temporario; // variavel temporaria para validar KP, KI e KD
+    char dado; // Armazena temporariamente cada caractere recebido pela UART.
+	char texto[20]; //Buffer utilizado para converter valores numéricos em texto através da função dtostrf()
+    float min_temporario; //Armazena temporariamente o novo limite mínimo
+    float max_temporario; //Armazena temporariamente o novo limite máximo
+	float setpoint_temporario; //Armazena temporariamente o novo setpoint.
+	float ganho_temporario; //Armazena temporariamente os novos ganhos do PID (KP, KI e KD).
 
     //Verifica se chegou algum dado pela UART
     //UCSR0A: Possuí informações sobre o estado da comunicação serial.
     //RXC0: Indica se existe algum dado recebido aguardando leitura, 1 se sim, 0 se não
     if(UCSR0A & (1 << RXC0)){ 
-        dado = UDR0; //Lê o caractere
+        dado = UDR0; // Lê o caractere recebido e armazena na variável 'dado' e retira do registrador de recepção
         if(dado == '\r'){//Correção para terminais que encaminham \r\n em caso de enter
             return;
         }
@@ -362,7 +362,7 @@ void atualizar_limites(void){
 
         else if(indice < sizeof(buffer) - 1){
 
-            buffer[indice++] = dado;
+            buffer[indice++] = dado; // Armazena o caractere recebido na posição atual e incrementa o índice para a próxima posição.
         }
         else{
 
@@ -374,9 +374,9 @@ void atualizar_limites(void){
                 dado = UDR0;
             }
 
-                indice = 0;
-                memset(buffer, 0, sizeof(buffer));
-                UART_texto("Erro: comando muito grande!\n");
+                indice = 0; //Reinicia o índice para permitir receber um novo comando.
+                memset(buffer, 0, sizeof(buffer));  //Limpa todo o conteúdo anterior do buffer.
+                UART_texto("Erro: comando muito grande!\n"); //Informa que o comando ultrapassou o tamanho permitido.
         }
         
     }
