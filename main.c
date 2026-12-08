@@ -14,8 +14,16 @@
 #define TS_CONTROLE   0.5f // Periodo de amostragem do controlador em segundos (2 Hz = 0,5 s)
 #define PID_SAIDA_MIN   0.0f // Limite minimo da saida de controle (0% de potencia na lampada)
 #define PID_SAIDA_MAX   100.0f // Limite maximo da saida de controle (100% de potencia na lampada)
-#define USAR_PID        0      // 0 = malha ON-OFF com histerese (obrigatorio) | 1 = malha PID completa
+#define USAR_PID        0      // Modo inicial; MODE=PID ou MODE=ONOFF via UART.
+#define DEBOUNCE_TICKS  4      //4 amostras consecutivas do Timer2 (~33 ms).
+#define RX_TAM          128    //   Potencia de 2; fila de recepcao UART.
+#define TX_TAM          256    //Fila de transmissao UART (indice uint8_t).
+#define LINHA_TX_TAM    80     //Monta uma linha antes de enfileirar.
+#define LIMITE_LM35_C   150.0f //Limite numerico; confirme a variante do LM35.
+#define GANHO_MAX       1000.0f //Limite numerico, nao e recomendacao de sintonia.
 #define HISTERESE_C     0.5f   //banda morta (+/- 0,5 °C) para evitar chaveamento rapido no modo ON-OFF
+#define ENSAIO_TICKS_MAX 3600u // Ate 1800 s (2 Hz).
+#define ENSAIO_TETO_C 60.0f // Teto adicional; usar limite menor se a bancada exigir.
 #define FILTRO_M        120    // Comprimento do filtro FIR de Media Movel (120 amostras a ~120 Hz = janela de ~1 s)
 
 // Estrutura que agrupa parametros e estados internos do controlador PID paralelo
@@ -34,9 +42,9 @@ typedef struct {
     uint8_t inicializado; 	// Flag (0/1) que evita pico derivativo na primeira execucao do controle
 } PID_Controle;
 
-typedef struct {
+typedef struct {//Justificativa o README
     uint16_t amostras[FILTRO_M]; // Buffer circular com as ultimas M leituras brutas do ADC
-    uint32_t soma;  // Soma acumulada das M amostras no buffer
+    volatile uint32_t soma;  // Compartilhada pela ISR do ADC e snapshot do Timer1.
     uint8_t pos;    // Posicao atual de escrita no buffer circular (0..FILTRO_M-1)
     uint8_t inicializado;   // Flag para preencher o buffer com a 1a leitura (evita iniciar em 0 °C)
 } Filtro_MediaMovel;
@@ -53,6 +61,27 @@ PID_Controle pid_temp; //instancia global do controlador PID
 Filtro_MediaMovel filtro_adc; //instancia global do filtro FIR
 volatile uint8_t flag_controle = 0; //flag sinalizada pela ISR do Timer1 a cada 0,5 s
 volatile uint8_t flag_amostrar_filtro = 0;// flag sinalizada pela ISR do Timer2 a ~120 Hz
+
+//Estados compartilhados entre interrupcoes e main.
+volatile uint32_t soma_controle = 0; // snapshot do FIR a cada tick de 0,5 s
+volatile uint8_t falha_prazo = 0;    // indica tick de controle perdido ou ADC ocupado
+volatile uint8_t eventos_botoes = 0;
+static uint8_t estado_botao[2] = {0, 0};
+static uint8_t cont_botao[2] = {0, 0};
+static uint8_t modo_pid = USAR_PID;
+static volatile uint8_t rx_fila[RX_TAM], tx_fila[TX_TAM];
+static volatile uint8_t rx_inicio, rx_fim, rx_falha, tx_inicio, tx_fim;
+static char linha_tx[LINHA_TX_TAM];
+static uint8_t linha_len, linha_excedida, descartar_rx;
+static uint8_t tx_perdas; // contador saturado de linhas nao enfileiradas
+
+//Estados do ensaio; acessados somente no main.
+typedef enum { NORMAL, BASE_PENDENTE, BASE_ATIVA, DEGRAU_PENDENTE,
+               DEGRAU_ATIVO, ENSAIO_PARADO } Estado_Ensaio;
+static Estado_Ensaio estado_ensaio = NORMAL;
+static float pwm_base, pwm_degrau;
+static uint16_t ticks_ensaio, duracao_ticks = 600u; // 300 s por etapa
+static volatile uint16_t adc_ultimo, adc_controle; // leitura bruta para limite termico
 
 void PID_init(PID_Controle *pid, float Kp, float Ki, float Kd, float Ts, float tau_d, float u_min, float u_max) {
     pid->Kp = Kp;
@@ -211,25 +240,59 @@ void config_Timer1_2Hz(void) {
     TCCR1A = 0x00; //desconecta pinos OC1A/OC1B e define WGM11:0=00
     TCCR1B = (1 << WGM12) | (1 << CS12); //WGM13:0=0100 ativa modo CTC (Tab. 15-5); CS12:0=100 prescaler 256
     OCR1A = 31249; // conta de 0 a 31249 (31250 pulsos * 16 us = 0,500000 s exatos)
+    TIFR1 = (1 << OCF1A); // Limpa compare pendente.
     TIMSK1 = (1 << OCIE1A); //habilita interrupcao de Compare Match A no Timer1 
 } 
 
  
 ISR(TIMER1_COMPA_vect) { // Rotina de interrupcao do Timer1 Compare Match A, frequencia de 2 hz
-    flag_controle = 1; //avisa o main() para ler o LM35, atualizar o controle e enviar pela UART
+    // Snapshot no instante de amostragem, sem leitura rasgada.
+    if (flag_controle) falha_prazo = 1;
+    soma_controle = filtro_adc.soma;
+    adc_controle = adc_ultimo; //Snapshot da leitura bruta.
+    flag_controle = 1;//avisa o main() para ler o LM35, atualizar o controle e enviar pela UART
 }
 
 // Timer2 (8 bits) em Modo CTC (Modo 2, TOP = OCR2A) para amostragem do filtro em ~120 Hz
 // Prescaler 1024: OCR2A = [(16.000.000 / (1024 * 120)) - 1] = 129 -> f = 120,19 Hz
 void config_Timer2_120Hz(void) {
-    TCCR2A = (1 << WGM21);                            // WGM22:0=010 ativa modo CTC; pinos OC2A/OC2B desconectados
+    TCCR2A = (1 << WGM21); // WGM22:0=010 ativa modo CTC; pinos OC2A/OC2B desconectados
     TCCR2B = (1 << CS22) | (1 << CS21) | (1 << CS20); // CS22:0=111 define prescaler 1024 no Timer2
-    OCR2A = 129;                                      // conta de 0 a 129 (130 pulsos * 64 us = 8,32 ms -> ~120,19 Hz)
-    TIMSK2 = (1 << OCIE2A);                           // habilita interrupcao de Compare Match A no Timer2
+    OCR2A = 129; // conta de 0 a 129 (130 pulsos * 64 us = 8,32 ms -> ~120,19 Hz)
+    TCNT2 = 0; //Reinicia base de tempo.
+    TIFR2 = (1 << OCF2A); // Limpa compare pendente.
+    TIMSK2 = (1 << OCIE2A); // habilita interrupcao de Compare Match A no Timer2
+}
+
+// Timer2 agenda ADC e realiza debounce por interrupcao.
+static void debounce_tick(uint8_t i, uint8_t pressionado) {
+    if (pressionado == estado_botao[i]) {
+        cont_botao[i] = 0;
+        return;
+    }
+    if (++cont_botao[i] >= DEBOUNCE_TICKS) {
+        estado_botao[i] = pressionado;
+        cont_botao[i] = 0;
+        if (pressionado) eventos_botoes |= (1 << i); // um evento por pressao
+    }
 }
 
 ISR(TIMER2_COMPA_vect) { // Rotina de interrupcao do Timer2 Compare Match A, frequencia de ~120 Hz
-    flag_amostrar_filtro = 1; // avisa o main() para amostrar o ADC e alimentar o filtro FIR
+        if (!(ADCSRA & (1 << ADSC))) {
+        // A conversao termina em ~104 us e o resultado chega pela ISR ADC.
+        // ADIF e W1C: escrever 0 nele preserva eventual flag pendente.
+        ADCSRA = (ADCSRA & ~(1 << ADIF)) | (1 << ADSC);
+    } else {
+        falha_prazo = 1;
+    }
+    uint8_t pinos = PINC;
+    debounce_tick(0, !(pinos & (1 << PC0)));
+    debounce_tick(1, !(pinos & (1 << PC1)));
+}
+
+ISR(ADC_vect) {
+    adc_ultimo = ADC; //Ultima amostra bruta.
+    filtro_atualizar(&filtro_adc, adc_ultimo); // atualiza FIR sem depender do main
 }
 
 void config_BUZZER(void){
@@ -267,21 +330,55 @@ void verificar_temperatura(void){
     }
 }
 
-void UART_transmitir(char dado){ //Função para encaminhar caracteres pela comunicação serial ex: UART_transmitir('A');
-
-    while(!(UCSR0A & (1 << UDRE0))); //Verifica se o registrador de transmissão da UART está disponível para receber um novo dado e quando disponível da sequência no código
-
-    UDR0 = dado; //Adiciona o caractere no registrador de transmissão
+// UART nao bloqueante; RX e TX por interrupcao.
+ISR(USART_RX_vect) {
+    uint8_t status = UCSR0A;
+    uint8_t dado = UDR0;
+    uint8_t proximo = (rx_fim + 1) & (RX_TAM - 1);
+    if (rx_falha || (status & ((1 << FE0) | (1 << DOR0) | (1 << UPE0))) || proximo == rx_inicio) {
+        rx_falha = 1; // main ressincroniza no proximo fim de linha
+        return;
+    }
+    rx_fila[rx_fim] = dado;
+    rx_fim = proximo;
 }
 
-void UART_texto(const char *texto){ //Função para encaminhar uma frase pela comunicação serial ex: UART_texto('Temperatura fora dos limites') && adicionado const para evitar avisos ao passar texto entre aspas
-
-    while(*texto){ //Transmite letra por letra da frase através da função UART_transmitir();
-
-        UART_transmitir(*texto);
-
-        texto++; //Avança 1 caractere
+ISR(USART_UDRE_vect) {
+    if (tx_inicio == tx_fim) {
+        UCSR0B &= ~(1 << UDRIE0);
+    } else {
+        UDR0 = tx_fila[tx_inicio++]; // uint8_t retorna a zero apos 255
     }
+}
+
+static void UART_enfileirar_linha(void) {
+    uint8_t livre = (uint8_t)(tx_inicio - tx_fim - 1);
+    if (linha_excedida || livre < linha_len) {
+        if (tx_perdas < 255) tx_perdas++;
+    } else {
+        // Copia sem bloquear ISRs; publica o fim somente apos copiar a linha.
+        uint8_t fim = tx_fim;
+        for (uint8_t i = 0; i < linha_len; i++) tx_fila[fim++] = linha_tx[i];
+        { 
+            uint8_t sreg_anterior = SREG;
+            cli();
+            tx_fim = fim;
+            UCSR0B |= (1 << UDRIE0);
+            SREG = sreg_anterior; // restaura inclusive o estado anterior de interrupcao
+        }
+    }
+    linha_len = 0;
+    linha_excedida = 0;
+}
+
+void UART_transmitir(char dado) {
+    if (linha_len < LINHA_TX_TAM) linha_tx[linha_len++] = dado;
+    else linha_excedida = 1;
+    if (dado == '\n') UART_enfileirar_linha();
+}
+
+void UART_texto(const char *texto) {
+    while (*texto) UART_transmitir(*texto++);
 }
 
 void enviar_telemetria_UART(void) { // Envia periodicamente temperatura atual, setpoint e potencia PWM pela UART
@@ -296,211 +393,285 @@ void enviar_telemetria_UART(void) { // Envia periodicamente temperatura atual, s
     UART_texto(" C | PWM: "); 
     dtostrf(saida_controle, 5, 1, texto); //formata duty cycle atual em %
     UART_texto(texto);
+    UART_texto("% | Modo: "); //Mostra a malha realmente ativa.
+    UART_texto(estado_ensaio == ENSAIO_PARADO ? "PARADO\r\n" :
+               (modo_pid ? "PID/PI\r\n" : "ONOFF\r\n"));
+    UART_texto(texto);
     UART_texto("%\r\n"); //Encerra a linha de telemetria
 } 
 
-void atualizar_limites(void){
+//Parser nao bloqueante e selecao de modo pela UART.
+static uint8_t ler_numero(const char *s, float maximo, float *valor) {
+    char *fim;
+    float v = (float)strtod(s, &fim);
+    if (fim == s) return 0;
+    // Substitui isspace() por comparacao direta.
+    while (*fim == ' ' || *fim == '\t' || *fim == '\r' || *fim == '\n' ||
+           *fim == '\v' || *fim == '\f') fim++;
+    if (*fim || !(v >= 0.0f && v <= maximo)) return 0; // rejeita NaN/Inf
+    *valor = v;
+    return 1;
+}
 
-    char dado; // Armazena temporariamente cada caractere recebido pela UART.
-	char texto[20]; //Buffer utilizado para converter valores numéricos em texto através da função dtostrf()
-    float min_temporario; //Armazena temporariamente o novo limite mínimo
-    float max_temporario; //Armazena temporariamente o novo limite máximo
-	float setpoint_temporario; //Armazena temporariamente o novo setpoint.
-	float ganho_temporario; //Armazena temporariamente os novos ganhos do PID (KP, KI e KD).
+static void resetar_pid(void) {
+    PID_init(&pid_temp, pid_temp.Kp, pid_temp.Ki, pid_temp.Kd, TS_CONTROLE,
+             pid_temp.tau_d, PID_SAIDA_MIN, PID_SAIDA_MAX);
+}
 
-    //Verifica se chegou algum dado pela UART
-    //UCSR0A: Possuí informações sobre o estado da comunicação serial.
-    //RXC0: Indica se existe algum dado recebido aguardando leitura, 1 se sim, 0 se não
-    if(UCSR0A & (1 << RXC0)){ 
-        dado = UDR0; // Lê o caractere recebido e armazena na variável 'dado' e retira do registrador de recepção
-        if(dado == '\r'){//Correção para terminais que encaminham \r\n em caso de enter
+//Caracterizacao da planta em malha aberta.
+static uint8_t ensaio_ativo(void) {
+    return estado_ensaio == BASE_PENDENTE || estado_ensaio == BASE_ATIVA ||
+           estado_ensaio == DEGRAU_PENDENTE || estado_ensaio == DEGRAU_ATIVO;
+}
+
+static void encerrar_ensaio(const char *motivo) {
+    saida_controle = 0.0f;
+    atualizar_PWM(saida_controle);
+    estado_ensaio = ENSAIO_PARADO; // nao volta a aquecer automaticamente
+    resetar_pid();
+    UART_texto(motivo);
+}
+
+// Registro CSV a cada 0,5 s. Tempo derivado do Timer1, nao do terminal.
+static void registrar_ensaio(const char *fase, uint16_t ticks, float pwm) {
+    char texto[16];
+    UART_texto(fase); UART_transmitir(',');
+    dtostrf(ticks * TS_CONTROLE, 1, 1, texto); UART_texto(texto); UART_transmitir(',');
+    dtostrf(temperatura_convertida, 1, 3, texto); UART_texto(texto); UART_transmitir(',');
+    dtostrf(pwm, 1, 3, texto); UART_texto(texto); UART_texto("\r\n");
+}
+
+static void executar_ensaio(uint16_t adc_bruto) {
+    float limite = temperatura_MAX < ENSAIO_TETO_C ? temperatura_MAX : ENSAIO_TETO_C;
+    float t_bruta = adc_bruto * 500.0f / 1024.0f;
+    // Corte por temperatura filtrada ou bruta; ADC zero indica leitura suspeita.
+    // Nao substitui protecao termica independente nem supervisao da bancada.
+    if (temperatura_convertida >= limite || t_bruta >= limite || adc_bruto == 0) {
+        encerrar_ensaio("# ABORTADO: limite termico ou ADC zero\r\n");
+        return;
+    }
+    if (estado_ensaio == BASE_PENDENTE || estado_ensaio == DEGRAU_PENDENTE) {
+        uint8_t base = estado_ensaio == BASE_PENDENTE;
+        estado_ensaio = base ? BASE_ATIVA : DEGRAU_ATIVO;
+        ticks_ensaio = 0;
+        saida_controle = base ? pwm_base : pwm_degrau;
+        // A medicao de t=0 antecede a aplicacao do novo PWM.
+        atualizar_PWM(saida_controle);
+        registrar_ensaio(base ? "BASE" : "STEP", ticks_ensaio, saida_controle);
+    } else {
+        ++ticks_ensaio;
+        registrar_ensaio(estado_ensaio == BASE_ATIVA ? "BASE" : "STEP",
+                         ticks_ensaio, saida_controle);
+        if (tx_perdas) {
+            encerrar_ensaio("# ABORTADO: perda de dados\r\n");
             return;
         }
-        else if(dado == '\n'){ //Se enter/quebra de linha, acabou o comando
-
-            buffer[indice] = '\0'; //Indica o final da string
-
-            if(strncmp(buffer, "MIN=", 4) == 0){//Compara duas Strings, no caso Buffer e "MIN=", se MIN= estiver nos 4 primeiros caracteres de buffer, sabemos que o usuário quer alterar o valor mínimo, se iguais retornam 0(entrando no if)
-
-                min_temporario = atof(&buffer[4]);//Extrai do buffer somente o valor digitado
-                if((min_temporario < 0) || (min_temporario >= temperatura_MAX)){
-                  UART_texto("Valor min inválido\n");
-                }
-                else{
-                    temperatura_MIN = min_temporario;
-                    UART_texto("MIN atualizado!\r\n");//Imprime no serial a mensagem avisando que a temperatura foi atualizada
-                    if(temperatura_desejada <= temperatura_MIN){
-                        temperatura_desejada = (temperatura_MIN + ((temperatura_MAX - temperatura_MIN)/2));
-                        UART_texto("setpoint atualizado!\n");
-                    }
-                }
-            }
-
-            else if(strncmp(buffer, "MAX=", 4) == 0){//Compara duas Strings, no caso Buffer e "MAX=", se MAX= estiver nos 4 primeiros caracteres de buffer, sabemos que o usuário quer alterar o valor máximo, se iguais retornam 0(entrando no if)
-
-                max_temporario = atof(&buffer[4]);//Extrai do buffer somente o valor digitado
-                if(max_temporario <= temperatura_MIN){
-                    UART_texto("Valor max inválido\n");
-                }
-                else{
-                    temperatura_MAX = max_temporario;
-                    UART_texto("MAX atualizado!\r\n");//Imprime no serial a mensagem avisando que a temperatura foi atualizada
-                    if(temperatura_desejada >= temperatura_MAX){
-                        temperatura_desejada = (temperatura_MIN + ((temperatura_MAX - temperatura_MIN)/2));
-                        UART_texto("setpoint atualizado!\n");
-                    }
-                }
-            }
-            
-            else if(strncmp(buffer, "SET=", 4) == 0){//Compara duas Strings, no caso Buffer e "SET=", se SET= estiver nos 4 primeiros caracteres de buffer, sabemos que o usuário quer alterar o valor máximo, se iguais retornam 0(entrando no if)
-
-                setpoint_temporario = atof(&buffer[4]);//Extrai do buffer somente o valor digitado
-                if((setpoint_temporario < temperatura_MIN) || (setpoint_temporario > temperatura_MAX)){
-                    UART_texto("Valor setpoint inválido\n");
-                }
-                else{
-                    temperatura_desejada = setpoint_temporario;
-                    UART_texto("Setpoint atualizado para: ");
-                    dtostrf(temperatura_desejada, 5, 1, texto); //dtostrf(valor, largura, casas_decimais, destino);
-                    UART_texto(texto);
-                    UART_texto("\r\n");
-                }
-            }
-
-			else if(strncmp(buffer, "KP=", 3) == 0){ //comando serial para ajustar Kp (ex: KP=2.5)
-                ganho_temporario = atof(&buffer[3]); //extrai numero apos "KP="
-                if(ganho_temporario < 0.0f){ // impede ganho negativo
-                    UART_texto("Valor KP invalido\r\n"); 
-                }
-                else{ 
-                    pid_temp.Kp = ganho_temporario; // <<<atualiza Kp na struct do PID
-                    UART_texto("KP atualizado para: "); 
-                    dtostrf(pid_temp.Kp, 6, 3, texto);//3 casas decimais para ganhos pequenos
-                    UART_texto(texto);
-                    UART_texto("\r\n");
-                } 
-            } 
-
-            else if(strncmp(buffer, "KI=", 3) == 0){ // comando serial para ajustar Ki (ex: KI=0.08)
-                ganho_temporario = atof(&buffer[3]); // extrai numero apos "KI="
-                if(ganho_temporario < 0.0f){ // impede ganho negativo
-                    UART_texto("Valor KI invalido\r\n"); 
-                } 
-                else{
-                    pid_temp.Ki = ganho_temporario;//atualiza Ki na struct do PID
-                    if(ganho_temporario == 0.0f){ //se zerar Ki, limpa o integrador acumulado
-                        pid_temp.integrador = 0.0f;
-                    } 
-                    UART_texto("KI atualizado para: "); 
-                    dtostrf(pid_temp.Ki, 6, 3, texto); 
-                    UART_texto(texto); 
-                    UART_texto("\r\n");
-                } 
-            } 
-
-            else if(strncmp(buffer, "KD=", 3) == 0){ // comando serial para ajustar Kd (0.0 = PI puro)
-                ganho_temporario = atof(&buffer[3]); // extrai numero apos "KD="
-                if(ganho_temporario < 0.0f){ // impede ganho negativo
-                    UART_texto("Valor KD invalido\r\n"); 
-                } 
-                else{
-                    pid_temp.Kd = ganho_temporario; // atualiza Kd na struct do PID
-                    if(ganho_temporario == 0.0f){ // se zerar Kd, limpa memoria da derivada
-                        pid_temp.d_anterior = 0.0f;
-                    } 
-                    UART_texto("KD atualizado para: ");
-                    dtostrf(pid_temp.Kd, 6, 3, texto); 
-                    UART_texto(texto); 
-                    UART_texto("\r\n");
-                } 
-            } 
-            else{
-                UART_texto("Comando invalido!\r\n");//Avisa que o comando foi inválido
-            }
-
-            indice = 0; //retorna o indice para 0
+        if (ticks_ensaio >= duracao_ticks) {
+            if (estado_ensaio == DEGRAU_ATIVO)
+                encerrar_ensaio("# FIM STEP: PWM=0; selecione MODE para retomar\r\n");
+            else
+                encerrar_ensaio("# ABORTADO: tempo da base esgotado\r\n");
         }
-
-        else if(indice < sizeof(buffer) - 1){
-
-            buffer[indice++] = dado; // Armazena o caractere recebido na posição atual e incrementa o índice para a próxima posição.
-        }
-        else{
-
-            // Descarta os caracteres restantes até receber ENTER
-            while(dado != '\n'){
-
-                while(!(UCSR0A & (1 << RXC0)));
-
-                dado = UDR0;
-            }
-
-                indice = 0; //Reinicia o índice para permitir receber um novo comando.
-                memset(buffer, 0, sizeof(buffer));  //Limpa todo o conteúdo anterior do buffer.
-                UART_texto("Erro: comando muito grande!\n"); //Informa que o comando ultrapassou o tamanho permitido.
-        }
-        
     }
 }
 
-void verificar_BOTOES(void){
+static void informar_setpoint(void) {
     char texto[20];
-    
-    // Verifica se PC0 foi pressionado para aumentar o setpoint
-    if(!(PINC & (1 << PC0))){
+    UART_texto("Setpoint atualizado para: ");
+    dtostrf(temperatura_desejada, 5, 1, texto);
+    UART_texto(texto);
+    UART_texto(" C\r\n");
+}
 
-        if((temperatura_desejada + 0.1) <= temperatura_MAX){
-            temperatura_desejada += 0.1;
-            UART_texto("Setpoint atualizado para: ");
-            dtostrf(temperatura_desejada, 5, 1, texto);
-            UART_texto(texto);
-            UART_texto("\r\n");
+static void processar_comando(void) {
+    float v;
+    char texto[20];
+    //Comandos do ensaio.
+    if (!strcmp(buffer, "STOP")) {
+        encerrar_ensaio("# STOP: PWM=0; selecione MODE para retomar\r\n");
+        return;
+    }
+    if (!strncmp(buffer, "STEP=", 5)) {
+        if (estado_ensaio != BASE_ATIVA || ticks_ensaio == 0 ||
+            !ler_numero(buffer+5, 100.0f, &v) || v <= pwm_base) goto invalido;
+        pwm_degrau = v;
+        estado_ensaio = DEGRAU_PENDENTE; // aplica no proximo tick do Timer1
+        return;
+    }
+    // Nao permite alterar parametros ou voltar ao PID durante o ensaio.
+    if (ensaio_ativo()) {
+        UART_texto("# Ensaio ativo: use STEP ou STOP\r\n");
+        return;
+    }
+    if (!strncmp(buffer, "DUR=", 4)) {
+        if (!ler_numero(buffer+4, ENSAIO_TICKS_MAX * TS_CONTROLE, &v) ||
+            v < 10.0f || v != (uint16_t)v) goto invalido;
+        duracao_ticks = (uint16_t)v * 2u;
+        UART_texto("# DUR atualizada (s por etapa)\r\n");
+        return;
+    }
+    if (!strncmp(buffer, "BASE=", 5)) {
+        if (!ler_numero(buffer+5, 100.0f, &v) || v >= 100.0f) goto invalido;
+        pwm_base = v;
+        estado_ensaio = BASE_PENDENTE;
+        UART_texto("# INICIO ENSAIO\r\n");
+        UART_texto("fase,tempo_s,temperatura_C,pwm_pct\r\n");
+        return;
+    }
+    if (!strcmp(buffer, "MODE=PID") || !strcmp(buffer, "MODE=ONOFF")) {
+        uint8_t novo = !strcmp(buffer, "MODE=PID");
+        if (novo != modo_pid || estado_ensaio == ENSAIO_PARADO) {
+            estado_ensaio = NORMAL;
+            resetar_pid(); // evita memoria integral/derivativa de modo anterior
+            modo_pid = novo;
+            if (!modo_pid) { // Retorna a um estado binario valido para a histerese.
+                saida_controle = PID_SAIDA_MIN;
+                atualizar_PWM(saida_controle);
+            }
         }
+        UART_texto(modo_pid ? "Modo PID/PI ativo\r\n" : "Modo ON-OFF ativo\r\n");
+        return;
+    }
+    if (!strncmp(buffer, "MIN=", 4)) {
+        if (!ler_numero(buffer+4, LIMITE_LM35_C, &v) || v >= temperatura_MAX) goto invalido;
+        temperatura_MIN = v;
+        UART_texto("MIN atualizado!\r\n");
+        if (temperatura_desejada <= temperatura_MIN) {
+            temperatura_desejada = (temperatura_MIN + temperatura_MAX) * 0.5f;
+            informar_setpoint();
+        }
+    } else if (!strncmp(buffer, "MAX=", 4)) {
+        if (!ler_numero(buffer+4, LIMITE_LM35_C, &v) || v <= temperatura_MIN) goto invalido;
+        temperatura_MAX = v;
+        UART_texto("MAX atualizado!\r\n");
+        if (temperatura_desejada >= temperatura_MAX) {
+            temperatura_desejada = (temperatura_MIN + temperatura_MAX) * 0.5f;
+            informar_setpoint();
+        }
+    } else if (!strncmp(buffer, "SET=", 4)) {
+        if (!ler_numero(buffer+4, LIMITE_LM35_C, &v) || v < temperatura_MIN || v > temperatura_MAX) goto invalido;
+        temperatura_desejada = v;
+        informar_setpoint();
+    } else if (!strncmp(buffer, "KP=", 3) || !strncmp(buffer, "KI=", 3) || !strncmp(buffer, "KD=", 3)) {
+        if (!ler_numero(buffer+3, GANHO_MAX, &v)) goto invalido;
+        if (buffer[1] == 'P') pid_temp.Kp = v;
+        else if (buffer[1] == 'I') {
+            pid_temp.Ki = v;
+            if (v == 0.0f) pid_temp.integrador = 0.0f;
+        } else {
+            pid_temp.Kd = v;
+            if (v == 0.0f) pid_temp.d_anterior = 0.0f;
+        }
+        UART_transmitir('K'); UART_transmitir(buffer[1]);
+        UART_texto(" atualizado para: ");
+        dtostrf(v, 6, 3, texto);
+        UART_texto(texto); UART_texto("\r\n");
+    } else goto invalido;
+    return;
+    invalido:
+    UART_texto("Comando ou valor invalido!\r\n");
+}
 
-        // Aguarda o botão ser solto
-        while(!(PINC & (1 << PC0)));
+void atualizar_limites(void){
+    // falha: indica overflow/erro na fila de RX
+    // tem_dado: indica que um byte válido foi retirado da fila
+    // dado: guarda o byte retirado
+    uint8_t falha = 0, tem_dado = 0, dado = 0;
+
+    // Guarda o estado global de interrupções (para restaurar ao final)
+    uint8_t sreg_anterior = SREG;
+
+    cli();  // desabilita interrupções: garante acesso atômico à fila RX
+
+    if (rx_falha) {
+        // Overflow na fila: descarta tudo o que estava pendente
+        rx_inicio = rx_fim;
+        rx_falha  = 0;
+        falha     = 1;
+    } else if (rx_inicio != rx_fim) {
+        // Há dados disponíveis: retira o byte mais antigo da fila circular
+        dado      = rx_fila[rx_inicio];
+        rx_inicio = (rx_inicio + 1) & (RX_TAM - 1);  // avança com wrap-around
+        tem_dado  = 1;
     }
 
-    // Verifica se PC1 foi pressionado para diminuir o setpoint
-    if(!(PINC & (1 << PC1))){
+    // Restaura o estado anterior das interrupções (habilita se estava ligado)
+    SREG = sreg_anterior;
 
-        if((temperatura_desejada - 0.1) >= temperatura_MIN){
-            temperatura_desejada -= 0.1;
-            UART_texto("Setpoint atualizado para: ");
-            dtostrf(temperatura_desejada, 5, 1, texto); //dtostrf(valor, largura, casas_decimais, destino);
-            UART_texto(texto);
-            UART_texto("\r\n");
-        }
-
-        // Aguarda o botão ser solto
-        while(!(PINC & (1 << PC1)));
+    if (falha) {
+        // Em caso de overflow: zera o estado do comando e avisa o usuário
+        indice      = 0;          // limpa o acumulador do comando
+        descartar_rx = 1;         // descarta bytes até o próximo '\n'
+        UART_texto("Erro RX: reenvie apos ENTER\r\n");
     }
+
+    // Nada para processar, ou é '\r' (retorno de carro ignorado) → sai
+    if (!tem_dado || dado == '\r') return;
+
+    if (dado == '\n') {
+        // Fim de linha: comando completo → processa se for válido
+        if (!descartar_rx && indice) {
+            buffer[indice] = '\0';   // termina a string
+            processar_comando();     // executa o comando acumulado
+        }
+        // Reinicia o acumulador para o próximo comando
+        indice       = 0;
+        descartar_rx = 0;
+    } else if (!descartar_rx) {
+        // Caractere comum: verifica se é inválido ou se passou do buffer
+        if (dado == 0 || indice >= sizeof(buffer) - 1) {
+            descartar_rx = 1;  // marca para descartar o resto do comando
+            indice       = 0;  // zera o acumulador
+            UART_texto("Erro: comando muito grande ou invalido!\r\n");
+        } else {
+            buffer[indice++] = (char)dado;  // acumula o caractere
+        }
+    }
+}
+
+void verificar_BOTOES(void) {
+    uint8_t eventos;
+    { // [ALTERADO V2] Secao critica sem util/atomic.h.
+        uint8_t sreg_anterior = SREG;
+        cli();
+        eventos = eventos_botoes;
+        eventos_botoes = 0;
+        SREG = sreg_anterior; // restaura inclusive o estado anterior de interrupcao
+    }
+    if (ensaio_ativo()) return; // [ADICIONADO V2] Botoes nao interferem no ensaio.
+    if ((eventos & 3) == 1) {
+        float novo = temperatura_desejada + 0.1f;
+        temperatura_desejada = novo > temperatura_MAX ? temperatura_MAX : novo;
+        informar_setpoint();
+    } else if ((eventos & 3) == 2) {
+        float novo = temperatura_desejada - 0.1f;
+        temperatura_desejada = novo < temperatura_MIN ? temperatura_MIN : novo;
+        informar_setpoint();
+    }
+    // Dois botoes no mesmo tick: ignora para evitar comandos contraditorios.
 }
 
 int main(void){
 	uint8_t contador_envio = 0; //Divide a taxa de 0,5 s por 2 para enviar telemetria a cada 1,0 s
 
     config_BUZZER();
-    
     config_BOTOES();
-    
     UART_init();
-
 	config_ADC();
-
     filtro_init(&filtro_adc);
-
+    adc_ultimo = ler_ADC_bruto();
     filtro_atualizar(&filtro_adc, ler_ADC_bruto()); // Pre-carrega o buffer com a temperatura ambiente inicial
-
 	config_PWM();
-
     config_Timer1_2Hz();
-
     config_Timer2_120Hz();
-
 	PID_init(&pid_temp, 2.0f, 0.1f, 0.0f, TS_CONTROLE, 0.5f, PID_SAIDA_MIN, PID_SAIDA_MAX);
 
-	sei();
+    // Limpa ADIF da leitura inicial (W1C), habilita interrupcao do ADC.
+    ADCSRA |= (1 << ADIF) | (1 << ADIE);
+    config_Timer2_120Hz();
+    config_Timer1_2Hz();
+    sei();
+    UART_texto("Pronto: MODE=PID ou MODE=ONOFF; DUR=300; BASE=0; STEP=30; STOP\r\n");
 
     while(1){ //Manter loop para microcontrolador funcionar repetidamente
         //Verifica se chegou algum dado pela serial
@@ -520,7 +691,7 @@ int main(void){
 		if(flag_controle){ //executa a malha exatamente a cada 0,5 s (2 Hz) sem usar _delay_ms()
             flag_controle = 0; //limpa a flag para o proximo disparo do Timer1
 
-            temperatura_convertida = ler_temperatura_LM35(); //le ADC2 e converte tensao do LM35 para °C
+            temperatura_convertida = filtro_obter_temperatura(&filtro_adc); //le ADC2 e converte tensao do LM35 para °C
             verificar_temperatura(); //movido para dentro da cadencia de 0,5 s apos atualizar a leitura
 
             if(USAR_PID){ //seleciona o algoritmo de controle conforme a macro do topo
