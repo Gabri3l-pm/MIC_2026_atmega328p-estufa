@@ -8,4 +8,4 @@ avr-objcopy -O ihex -R .eeprom main.elf main.hex
 avrdude -c arduino -p m328p -P COM4 -b 115200 -U flash:w:main.hex:i
 
 # 4) Disparar a coleta, acompanhar pelo LED e gerar dados_planta.csv
-powershell -ExecutionPolicy Bypass -File .\Monitor.ps1 -Porta COM4
+s

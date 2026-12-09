@@ -591,20 +591,21 @@ Manter o botão pressionado não gera repetição automática. Os botões são i
 
 O `monitor.ps1` configura a comunicação em **9600 baud, 8N1**, com final de linha LF. O firmware também aceita CRLF. Utilizar ponto como separador decimal e comandos em maiúsculas.
 
-| Comando (exemplo) | Descrição |
-| --- | --- |
-| `SET=30.0` | Define a referência em 30 °C. |
-| `MIN=20.0` | Configura o limite inferior de alarme. |
-| `MAX=45.0` | Configura o limite superior de alarme (valor ilustrativo). |
-| `MODE=ONOFF` | Seleciona o controle com histerese. |
-| `MODE=PID` | Seleciona o controlador PID/PI. |
-| `KP=2.5` | Ajusta o ganho proporcional. |
-| `KI=0.1` | Ajusta o ganho integral. |
-| `KD=0.0` | Ajusta o ganho derivativo; zero resulta em PI. |
-| `DUR=300` | Configura a duração máxima de cada etapa, de 10 a 1800 s inteiros. |
-| `BASE=0` | Inicia a etapa inicial da caracterização. |
-| `STEP=30` | Aplica o novo patamar de PWM, superior ao inicial. |
-| `STOP` | Zera o PWM e mantém o estado parado até retomada explícita ou reset. |
+| Comando (exemplo) | Descrição                                                            |
+| ----------------- | -------------------------------------------------------------------- |
+| `SET=30.0`        | Define a referência em 30 °C.                                        |
+| `MIN=20.0`        | Configura o limite inferior de alarme.                               |
+| `MAX=45.0`        | Configura o limite superior de alarme (valor ilustrativo).           |
+| `MODE=ONOFF`      | Seleciona o controle com histerese.                                  |
+| `MODE=PID`        | Seleciona o controlador PID/PI.                                      |
+| `KP=2.5`          | Ajusta o ganho proporcional.                                         |
+| `KI=0.1`          | Ajusta o ganho integral.                                             |
+| `KD=0.0`          | Ajusta o ganho derivativo; zero resulta em PI.                       |
+| `DUR=300`         | Configura a duração máxima de cada etapa, de 10 a 1800 s inteiros.   |
+| `BASE=0`          | Inicia a etapa inicial da caracterização.                            |
+| `STEP=30`         | Aplica o novo patamar de PWM, superior ao inicial.                   |
+| `STOP`            | Zera o PWM e mantém o estado parado até retomada explícita ou reset. |
+|                   |                                                                      |
 
 Durante o ensaio, somente `STEP=` (quando na etapa BASE ativa) e `STOP` são aceitos. Os demais parâmetros devem ser configurados antes de iniciar a caracterização. O reset reinicia o controle ON-OFF e pode reativar o aquecimento; não equivale a uma parada segura.
 

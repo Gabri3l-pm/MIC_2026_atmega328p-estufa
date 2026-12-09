@@ -4,7 +4,7 @@
 
 %2) Plotar sinal parte do sinal
 
-tamanhoVetor=2^nextpow2(32000); %Cortanto uma parte do sinal, na proxima potência 2, de acelerar processamento (o corte diminuirá¡ a resolução da FFT)
+tamanhoVetor=400; %Cortanto uma parte do sinal, na proxima potência 2, de acelerar processamento (o corte diminuirá¡ a resolução da FFT)
 
 sinal_cortado=dadosplanta(1:tamanhoVetor,2);
 
