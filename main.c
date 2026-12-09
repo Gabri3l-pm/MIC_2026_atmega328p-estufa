@@ -187,7 +187,8 @@ void config_ADC(void) { // fADC = 16.000.000 / 128 = 125 kHz
     ADMUX = (1 << REFS0) | (1 << MUX1); //REFS1:0=01 (AVCC=5V, Tab. 23-3); ADLAR=0 (dir.); MUX3:0=0010 seleciona ADC2/PC2
     DIDR0 = (1 << ADC2D); // desabilita buffer digital no pino PC2 para reduzir ruido/consumo
     ADCSRA = (1 << ADEN) | (1 << ADPS2) | (1 << ADPS1) | (1 << ADPS0); // ADEN=1 liga ADC; ADPS2:0=111 prescaler 128
-
+    //PC2 é o pino A2 do arduíno, para chegar no LM35 da bancada PIC-2377, é necessário realizar a conexão no pino CH1-2
+    
     ADCSRA |= (1 << ADSC); //dispara 1a conversao de inicializacao
     while (ADCSRA & (1 << ADSC)); //aguarda ADSC voltar a 0 indicando fim da conversao
     (void)ADC; //le ADCL/ADCH e descarta a primeira amostra de estabilizacao
@@ -207,6 +208,7 @@ void config_PWM(void) {
     TCCR0A = (1 << WGM01) | (1 << WGM00); // WGM02:0=011 seleciona Fast PWM 8 bits; COM0A1:0=00 inicia desligado em 0V
     TCCR0B = (1 << CS01) | (1 << CS00); //CS02:0=011 define prescaler 64 para fPWM = 976,56 Hz
     OCR0A = 0; //zera o registrador de comparacao do PWM
+    //PD6 é o pino D6 do arduíno, para chegar na lâmpada da bancada PIC-2377, é necessário realizar a conexão no pino CH2-2
 }
 
 void atualizar_PWM(float potencia_percent) {// Aplica potencia de 0,0% a 100,0% no PWM da lampada (trata 0% real sem pulso residual do Fast PWM
@@ -289,7 +291,7 @@ ISR(ADC_vect) {
 void config_BUZZER(void){
     DDRB |= (1 << PB0); //Configura PB0 como saída
     PORTB &= ~(1 << PB0); // Coloca PB0 em nível lógico LOW (0)
-    //PB0 é o pino 8 do arduíno, para chegar ao buzzer da bancada PIC-2377, é necessário realizar a conexão no pino CH1-6
+    //PB0 é o pino D8 do arduíno, para chegar ao buzzer da bancada PIC-2377, é necessário realizar a conexão no pino CH1-6
 }
 
 void config_BOTOES(void){
@@ -298,6 +300,8 @@ void config_BOTOES(void){
 
     // Habilita os resistores internos de pull-up
     PORTC |= (1 << PC0) | (1 << PC1);
+    //PC0 é o pino A0 do arduíno, para chegar no botão 0 da bancada PIC-2377, é necessário realizar a conexão no pino CH5-1 e fechar o GND no pino CH3-1
+    //PC1 é o pino A1 do arduíno, para chegar no botão 1 da bancada PIC-2377, é necessário realizar a conexão no pino CH5-2 e fechar o GND no pino CH3-1
 }
 
 void UART_init(void){
