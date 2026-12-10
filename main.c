@@ -398,7 +398,7 @@ void enviar_telemetria_UART(void) { // Envia periodicamente temperatura atual, s
 }
 
 //Parser nao bloqueante e selecao de modo pela UART.
-static uint8_t ler_numero(const char *s, float maximo, float *valor) {
+uint8_t ler_numero(const char *s, float maximo, float *valor) {
     char *fim;
     float v = (float)strtod(s, &fim);
     if (fim == s) return 0;
@@ -410,18 +410,18 @@ static uint8_t ler_numero(const char *s, float maximo, float *valor) {
     return 1;
 }
 
-static void resetar_pid(void) {
+void resetar_pid(void) {
     PID_init(&pid_temp, pid_temp.Kp, pid_temp.Ki, pid_temp.Kd, TS_CONTROLE,
              pid_temp.tau_d, PID_SAIDA_MIN, PID_SAIDA_MAX);
 }
 
 //Caracterizacao da planta em malha aberta.
-static uint8_t ensaio_ativo(void) {
+uint8_t ensaio_ativo(void) {
     return estado_ensaio == BASE_PENDENTE || estado_ensaio == BASE_ATIVA ||
            estado_ensaio == DEGRAU_PENDENTE || estado_ensaio == DEGRAU_ATIVO;
 }
 
-static void encerrar_ensaio(const char *motivo) {
+void encerrar_ensaio(const char *motivo) {
     saida_controle = 0.0f;
     atualizar_PWM(saida_controle);
     estado_ensaio = ENSAIO_PARADO; // nao volta a aquecer automaticamente
@@ -430,7 +430,7 @@ static void encerrar_ensaio(const char *motivo) {
 }
 
 // Registro CSV a cada 0,5 s. Tempo derivado do Timer1, nao do terminal.
-static void registrar_ensaio(const char *fase, uint16_t ticks, float pwm) {
+void registrar_ensaio(const char *fase, uint16_t ticks, float pwm) {
     char texto[16];
     UART_texto(fase); UART_transmitir(',');
     dtostrf(ticks * TS_CONTROLE, 1, 1, texto); UART_texto(texto); UART_transmitir(',');
@@ -438,7 +438,7 @@ static void registrar_ensaio(const char *fase, uint16_t ticks, float pwm) {
     dtostrf(pwm, 1, 3, texto); UART_texto(texto); UART_texto("\r\n");
 }
 
-static void executar_ensaio(uint16_t adc_bruto) {
+void executar_ensaio(uint16_t adc_bruto) {
     float limite = temperatura_MAX < ENSAIO_TETO_C ? temperatura_MAX : ENSAIO_TETO_C;
     float t_bruta = adc_bruto * 500.0f / 1024.0f;
     // Corte por temperatura filtrada ou bruta; ADC zero indica leitura suspeita.
@@ -472,7 +472,7 @@ static void executar_ensaio(uint16_t adc_bruto) {
     }
 }
 
-static void informar_setpoint(void) {
+void informar_setpoint(void) {
     char texto[20];
     UART_texto("Setpoint atualizado para: ");
     dtostrf(temperatura_desejada, 5, 1, texto);
@@ -480,7 +480,7 @@ static void informar_setpoint(void) {
     UART_texto(" C\r\n");
 }
 
-static void processar_comando(void) {
+void processar_comando(void) {
     float v;
     char texto[20];
     //Comandos do ensaio.
